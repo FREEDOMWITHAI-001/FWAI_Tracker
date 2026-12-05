@@ -5,8 +5,26 @@ import { Modal, Field, StatusSelect } from '@/components/ui';
 import { api } from '@/lib/client';
 import type { OpenAiAccount, Client } from '@/lib/types';
 
-// Client, project name, project API key, contact person, and one or more
-// WhatsApp numbers. No admin key, organization ID, OpenAI project ID, token
+type Person = { name: string; phones: string[] };
+
+const BLANK_PERSON: Person = { name: '', phones: [''] };
+
+/** Stored contacts are one row per number; the form groups them by person name. */
+function groupByPerson(initial?: OpenAiAccount): Person[] {
+  const contacts = initial?.contacts ?? (initial?.phones ?? []).map((phone) => ({ name: initial?.alert_name ?? null, phone }));
+  const byName = new Map<string, string[]>();
+  for (const c of contacts) {
+    const name = c.name ?? '';
+    byName.set(name, [...(byName.get(name) ?? []), c.phone]);
+  }
+  const people = [...byName].map(([name, phones]) => ({ name, phones }));
+  return people.length ? people : [BLANK_PERSON];
+}
+
+const smallBtn = { padding: '4px 10px', fontSize: 12 } as const;
+
+// Client, project name, project API key, and one or more people to WhatsApp,
+// each with a name and one or more numbers. No admin key, organization ID, OpenAI project ID, token
 // allocation or threshold percentages — the check is "can this key make a
 // request", which needs none of them. See migration 21.
 export function OpenAiAccountDialog({
@@ -24,20 +42,26 @@ export function OpenAiAccountDialog({
   const [form, setForm] = useState({
     client_id: initial?.client_id ?? clients[0]?.id ?? '',
     name: initial?.name ?? '',
-    alert_name: initial?.alert_name ?? '',
     api_key: '',
   });
-  // Always at least one row so the primary number has somewhere to go.
-  const [phones, setPhones] = useState<string[]>(initial?.phones?.length ? [...initial.phones] : ['']);
+  // Always at least one person so the primary number has somewhere to go.
+  const [people, setPeople] = useState<Person[]>(() => groupByPerson(initial));
   const [daily, setDaily] = useState(initial?.daily_check_enabled ?? true);
   const hasKey = !!initial?.has_key;
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
   const set = (k: string, v: string) => setForm((f) => ({ ...f, [k]: v }));
 
-  const setPhone = (i: number, v: string) => setPhones((p) => p.map((x, j) => (j === i ? v : x)));
-  const addPhone = () => setPhones((p) => [...p, '']);
-  const removePhone = (i: number) => setPhones((p) => (p.length === 1 ? [''] : p.filter((_, j) => j !== i)));
+  const updatePerson = (pi: number, fn: (p: Person) => Person) =>
+    setPeople((list) => list.map((p, j) => (j === pi ? fn(p) : p)));
+  const setName = (pi: number, name: string) => updatePerson(pi, (p) => ({ ...p, name }));
+  const setPhone = (pi: number, i: number, v: string) =>
+    updatePerson(pi, (p) => ({ ...p, phones: p.phones.map((x, j) => (j === i ? v : x)) }));
+  const addPhone = (pi: number) => updatePerson(pi, (p) => ({ ...p, phones: [...p.phones, ''] }));
+  const removePhone = (pi: number, i: number) =>
+    updatePerson(pi, (p) => ({ ...p, phones: p.phones.filter((_, j) => j !== i) }));
+  const addPerson = () => setPeople((list) => [...list, BLANK_PERSON]);
+  const removePerson = (pi: number) => setPeople((list) => list.filter((_, j) => j !== pi));
 
   const save = async () => {
     if (!form.client_id) return setErr('Pick a client.');
@@ -45,7 +69,9 @@ export function OpenAiAccountDialog({
     // Required on create; on edit, blank means "keep the saved key".
     if (!editing && !form.api_key.trim()) return setErr('Enter the OpenAI project API key.');
 
-    const cleaned = [...new Set(phones.map((p) => p.trim()).filter(Boolean))];
+    const cleaned = people.flatMap((p) =>
+      p.phones.map((phone) => ({ name: p.name.trim() || null, phone: phone.trim() })).filter((c) => c.phone)
+    );
     // Mirrors the server rule so the operator is told before the round trip. The
     // server also accepts a client-level number as the fallback; it will say so
     // if that applies.
@@ -59,8 +85,7 @@ export function OpenAiAccountDialog({
       const body: Record<string, unknown> = {
         client_id: form.client_id,
         name: form.name.trim(),
-        alert_name: form.alert_name.trim() || null,
-        phones: cleaned,
+        contacts: cleaned,
         daily_check_enabled: daily,
       };
       // Only send a key when one was typed, so "leave blank to keep" works —
@@ -128,52 +153,75 @@ export function OpenAiAccountDialog({
         />
       </Field>
 
-      <Field label="Contact person name" hint="Defaults to the client's contact if blank.">
-        <input
-          className="input"
-          value={form.alert_name}
-          onChange={(e) => set('alert_name', e.target.value)}
-          placeholder="Acme ops"
-        />
-      </Field>
-
       <Field
-        label="WhatsApp / mobile numbers"
-        hint="Everyone here is messaged over the existing AI Sensy setup if this project runs out of credit — once each per incident. With country code, e.g. +91XXXXXXXXXX. Leave empty to fall back to the client's alert number."
+        label="WhatsApp contacts"
+        hint="Everyone here is messaged over the existing AI Sensy setup as soon as this project runs out of credit, then reminded once a day at 18:00 IST until it is recharged. Use + to add another number for the same person. With country code, e.g. +91XXXXXXXXXX. Leave empty to fall back to the client's alert number."
       >
-        <div style={{ display: 'grid', gap: 6 }}>
-          {phones.map((p, i) => (
-            <div key={i} style={{ display: 'flex', gap: 6 }}>
-              <input
-                className="input"
-                value={p}
-                onChange={(e) => setPhone(i, e.target.value)}
-                placeholder="+919999999999"
-                style={{ flex: 1 }}
-              />
-              {/* The first row has no Remove: clearing it is how you empty the
-                  list, and a Remove that silently re-adds a blank row reads as
-                  broken. */}
-              {i > 0 && (
-                <button
-                  className="btn btn-ghost"
-                  type="button"
-                  onClick={() => removePhone(i)}
-                  style={{ padding: '4px 10px', fontSize: 12, color: 'var(--red)' }}
-                >
-                  Remove
-                </button>
-              )}
+        <div style={{ display: 'grid', gap: 10 }}>
+          {people.map((person, pi) => (
+            <div key={pi} style={{ display: 'grid', gap: 6 }}>
+              {person.phones.map((phone, i) => (
+                <div key={i} style={{ display: 'flex', gap: 6 }}>
+                  {i === 0 ? (
+                    <input
+                      className="input"
+                      value={person.name}
+                      onChange={(e) => setName(pi, e.target.value)}
+                      placeholder="Name"
+                      aria-label="Contact name"
+                      style={{ flex: '0 0 38%' }}
+                    />
+                  ) : (
+                    <div style={{ flex: '0 0 38%' }} />
+                  )}
+                  <input
+                    className="input"
+                    value={phone}
+                    onChange={(e) => setPhone(pi, i, e.target.value)}
+                    placeholder="+919999999999"
+                    aria-label={`Mobile number for ${person.name || 'this contact'}`}
+                    style={{ flex: 1 }}
+                  />
+                  {i === 0 ? (
+                    <button
+                      className="btn btn-ghost"
+                      type="button"
+                      onClick={() => addPhone(pi)}
+                      title="Add another number for this person"
+                      aria-label="Add another number for this person"
+                      style={{ ...smallBtn, fontSize: 16 }}
+                    >
+                      +
+                    </button>
+                  ) : (
+                    <button
+                      className="btn btn-ghost"
+                      type="button"
+                      onClick={() => removePhone(pi, i)}
+                      style={{ ...smallBtn, color: 'var(--red)' }}
+                    >
+                      Remove
+                    </button>
+                  )}
+                  {/* The first person has no Remove: clearing it is how you empty
+                      the list. */}
+                  {i === 0 && pi > 0 && (
+                    <button
+                      className="btn btn-ghost"
+                      type="button"
+                      onClick={() => removePerson(pi)}
+                      style={{ ...smallBtn, color: 'var(--red)' }}
+                    >
+                      Remove
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
           ))}
           <div>
-            <button
-              className="btn btn-ghost"
-              type="button"
-              onClick={addPhone}
-              style={{ padding: '4px 10px', fontSize: 12.5 }}
-            >
-              + Add another number
+            <button className="btn btn-ghost" type="button" onClick={addPerson} style={{ ...smallBtn, fontSize: 12.5 }}>
+              + Add another person
             </button>
           </div>
         </div>
