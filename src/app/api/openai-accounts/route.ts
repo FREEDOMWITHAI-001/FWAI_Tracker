@@ -1,7 +1,7 @@
 import { insertOne, sql } from '@/lib/db';
 import { ok, bad, guard } from '@/lib/api';
 import { encrypt } from '@/lib/crypto';
-import { normalisePhones, replaceContacts } from '@/lib/openai-contacts';
+import { normaliseContacts, replaceContacts } from '@/lib/openai-contacts';
 
 export const runtime = 'nodejs';
 
@@ -27,7 +27,13 @@ const SELECT_SAFE = `
               from openai_account_contacts k
              where k.openai_account_id = a.id),
            '{}'
-         ) as phones
+         ) as phones,
+         coalesce(
+           (select json_agg(json_build_object('name', k.name, 'phone', k.phone) order by k.created_at asc)
+              from openai_account_contacts k
+             where k.openai_account_id = a.id),
+           '[]'
+         ) as contacts
     from openai_accounts a
     left join clients c on c.id = a.client_id
 `;
@@ -48,7 +54,8 @@ export async function GET() {
 }
 
 // POST /api/openai-accounts
-//   { client_id, name, api_key, alert_name?, phones?: string[], daily_check_enabled? }
+//   { client_id, name, api_key, contacts?: {name, phone}[], daily_check_enabled? }
+//   (`phones?: string[]` is still accepted in place of `contacts`.)
 //
 // That is the whole form. No admin key, organization ID, OpenAI project ID,
 // token allocation or threshold percentages — see migration 21 for why those
@@ -59,7 +66,7 @@ export async function POST(req: Request) {
     const client_id = body?.client_id;
     const name = String(body?.name ?? '').trim();
     const apiKey = String(body?.api_key ?? '').trim();
-    const phones = normalisePhones(body?.phones);
+    const contacts = normaliseContacts(body?.contacts ?? body?.phones);
     const dailyCheck = body?.daily_check_enabled === undefined ? true : !!body.daily_check_enabled;
 
     if (!client_id) return bad('Pick a client.');
@@ -71,7 +78,7 @@ export async function POST(req: Request) {
     // A project on the automatic schedule with nowhere to send its alert is a
     // monitor that cannot report, so it is refused at the door — unless the
     // client has a number the alerter can fall back to.
-    if (dailyCheck && !phones.length) {
+    if (dailyCheck && !contacts.length) {
       const client = await sql<{ alert_phone: string | null }>(
         'select alert_phone from clients where id = $1',
         [client_id]
@@ -101,8 +108,8 @@ export async function POST(req: Request) {
     }
 
     const saved = await insertOne<any>('openai_accounts', row);
-    if (phones.length) await replaceContacts(saved.id, phones);
+    if (contacts.length) await replaceContacts(saved.id, contacts);
     const { credentials_encrypted, ...safe } = saved;
-    return ok({ ...safe, has_key: !!credentials_encrypted, phones }, 201);
+    return ok({ ...safe, has_key: !!credentials_encrypted, contacts, phones: contacts.map((c) => c.phone) }, 201);
   });
 }

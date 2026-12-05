@@ -26,13 +26,15 @@
 // schedule itself lives entirely in the external job's configuration.
 //
 // CHECK FREQUENCY IS NOT ALERT FREQUENCY, and the two must not be confused. The
-// WhatsApp is governed by the per-recipient latch in `handleAlert`: one message
-// per recipient per no-credit episode, silence for as long as the episode lasts,
-// and a fresh message if it recovers and relapses.
+// WhatsApp is governed by the per-recipient latch in `handleAlert`: a message as
+// soon as a no-credit episode is seen, then one reminder a day on the 18:00 IST
+// check while it lasts (src/lib/openai-reminder.ts), and a fresh immediate
+// message if it recovers and relapses.
 
 import { exec, maybeOne, sql, updateById } from '@/lib/db';
 import { decrypt } from '@/lib/crypto';
 import { getAisensyConfig } from '@/lib/aisensy';
+import { isAlertDue } from '@/lib/openai-reminder';
 import { closeOrphanedIncidents, openIncident, resolveIncident, sendWhatsApp } from '@/lib/alerts';
 
 // Overridable so the app can be pointed at an OpenAI-compatible gateway or
@@ -239,6 +241,7 @@ export async function loadAccountForCheck(id: string): Promise<OpenAiAccountRow 
  */
 interface Recipient {
   id: string | null;
+  name: string | null;
   phone: string;
   alerted_at: string | null;
 }
@@ -252,7 +255,7 @@ interface Recipient {
  */
 async function recipientsFor(acct: OpenAiAccountRow): Promise<Recipient[]> {
   const own = await sql<Recipient>(
-    `select id, phone, alerted_at
+    `select id, name, phone, alerted_at
        from openai_account_contacts
       where openai_account_id = $1
       order by created_at asc`,
@@ -262,7 +265,7 @@ async function recipientsFor(acct: OpenAiAccountRow): Promise<Recipient[]> {
   if (acct.client_alert_phone) {
     // The fallback's "already told" state is the account latch, since there is
     // no contact row to stamp.
-    return [{ id: null, phone: acct.client_alert_phone, alerted_at: acct.alerted ? acct.last_alerted_at : null }];
+    return [{ id: null, name: null, phone: acct.client_alert_phone, alerted_at: acct.alerted ? acct.last_alerted_at : null }];
   }
   return [];
 }
@@ -280,7 +283,7 @@ async function clearRecipientLatches(accountId: string): Promise<void> {
  * Alert every recipient when a project ENTERS the no-credit state, and close the
  * incident when it leaves.
  *
- * ONE MESSAGE PER RECIPIENT PER EPISODE. The latch is per-recipient
+ * ONE MESSAGE PER RECIPIENT PER EPISODE, PLUS A DAILY REMINDER. The latch is per-recipient
  * (openai_account_contacts.alerted_at), not per-project, because with several
  * numbers a single project-level flag cannot express it: if two of three sends
  * succeed, setting the flag abandons the third forever and clearing it
@@ -288,7 +291,9 @@ async function clearRecipientLatches(accountId: string): Promise<void> {
  * contacts whose latch is still NULL gives exactly the required behaviour —
  * everyone hears once, a failed delivery is retried on the next check, and
  * nobody is told twice. Recovery clears every latch, so a relapse messages the
- * whole list again.
+ * whole list again. While the episode lasts, isAlertDue also treats a latch
+ * from an earlier IST day as due on the 18:00 IST check, so everyone is
+ * reminded once a day until someone recharges; sending re-stamps the latch.
  *
  * INVALID_KEY and CHECK_FAILED deliberately message nobody. Neither means the
  * client is out of credit, and a checker that cries wolf about its own
@@ -320,14 +325,15 @@ async function handleAlert(acct: OpenAiAccountRow, result: CheckResult): Promise
       return;
     }
 
-    const pending = recipients.filter((r) => !r.alerted_at);
-    if (!pending.length) return; // everyone has already been told about this episode
+    const now = new Date();
+    const pending = recipients.filter((r) => isAlertDue(r.alerted_at, now));
+    if (!pending.length) return; // everyone has been told, and no reminder is due yet
 
     const cfg = await getAisensyConfig();
     // Credit alerts prefer their own approved template; blank falls back to the
     // downtime one inside sendAisensy.
     const campaign = cfg.credits_campaign?.trim() || undefined;
-    const who = acct.alert_name || acct.client_alert_name || undefined;
+    const fallbackName = acct.alert_name || acct.client_alert_name || undefined;
 
     // Sequential, not parallel: the lists are short and AI Sensy is a rate-limited
     // third party, so a burst buys nothing and risks 429s that would look like
@@ -341,7 +347,7 @@ async function handleAlert(acct: OpenAiAccountRow, result: CheckResult): Promise
       const d = await sendWhatsApp(
         cfg,
         r.phone,
-        who,
+        r.name || fallbackName,
         [acct.name, clientName, 'NO CREDIT', 'OpenAI reports quota/credit exhausted'],
         campaign
       );
@@ -539,8 +545,8 @@ async function claimAccountsToCheck(): Promise<OpenAiAccountRow[]> {
  * project is never sent to OpenAI and can never produce a scheduled alert.
  *
  * CHECK FREQUENCY IS NOT ALERT FREQUENCY. The per-recipient latch in handleAlert
- * is what keeps a sustained no-credit episode to one WhatsApp per recipient,
- * independently of how often this runs.
+ * is what keeps a sustained no-credit episode to one WhatsApp per recipient per
+ * day (the 18:00 IST reminder), independently of how often this runs.
  */
 export async function runOpenAiChecks(): Promise<{ checked: number; claimed: number }> {
   // A deleted account cannot close its own incident — the claim below only

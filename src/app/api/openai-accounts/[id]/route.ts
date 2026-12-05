@@ -1,8 +1,8 @@
-import { deleteById, maybeOne, sql, updateById } from '@/lib/db';
+import { deleteById, maybeOne, updateById } from '@/lib/db';
 import { ok, bad, guard } from '@/lib/api';
 import { encrypt } from '@/lib/crypto';
 import { closeOrphanedIncidents } from '@/lib/alerts';
-import { normalisePhones, replaceContacts } from '@/lib/openai-contacts';
+import { contactsFor, normaliseContacts, replaceContacts, type Contact } from '@/lib/openai-contacts';
 
 export const runtime = 'nodejs';
 type Ctx = { params: Promise<{ id: string }> };
@@ -25,12 +25,8 @@ function sanitize(row: any) {
   return { ...rest, has_key: !!credentials_encrypted };
 }
 
-async function phonesFor(id: string): Promise<string[]> {
-  const rows = await sql<{ phone: string }>(
-    'select phone from openai_account_contacts where openai_account_id = $1 order by created_at asc',
-    [id]
-  );
-  return rows.map((r) => r.phone);
+function withContacts(contacts: Contact[]) {
+  return { contacts, phones: contacts.map((c) => c.phone) };
 }
 
 // GET /api/openai-accounts/[id] -> one account (no key), with its client name
@@ -45,10 +41,11 @@ export async function GET(_req: Request, { params }: Ctx) {
       [id]
     );
     if (!row) return bad('OpenAI account not found', 404);
-    const phones = await phonesFor(id);
+    const contacts = await contactsFor(id);
+    const phones = contacts.map((c) => c.phone);
     return ok({
       ...sanitize(row),
-      phones,
+      ...withContacts(contacts),
       effective_phones: phones.length ? phones : row.client_alert_phone ? [row.client_alert_phone] : [],
     });
   });
@@ -73,9 +70,11 @@ export async function PATCH(req: Request, { params }: Ctx) {
       }
     }
 
-    // Recipients, when the caller sent a list at all. Omitting `phones` leaves
-    // them untouched, so the row-level daily-check toggle can PATCH on its own.
-    const phones = body.phones === undefined ? null : normalisePhones(body.phones);
+    // Recipients, when the caller sent a list at all. Omitting `contacts` (and
+    // the older `phones`) leaves them untouched, so the row-level daily-check
+    // toggle can PATCH on its own.
+    const submitted = body.contacts ?? body.phones;
+    const contacts = submitted === undefined ? null : normaliseContacts(submitted);
 
     // Same rule as create, evaluated against what the row will BE after this
     // patch rather than what this request happened to mention.
@@ -91,7 +90,7 @@ export async function PATCH(req: Request, { params }: Ctx) {
 
     const willBeEnabled =
       patch.daily_check_enabled === undefined ? existing.daily_check_enabled : !!patch.daily_check_enabled;
-    const willHavePhones = phones === null ? Number(existing.contact_count) > 0 : phones.length > 0;
+    const willHavePhones = contacts === null ? Number(existing.contact_count) > 0 : contacts.length > 0;
     if (willBeEnabled && !willHavePhones && !existing.client_alert_phone) {
       return bad(
         'Add at least one WhatsApp number, or set an alert number on the client, before turning on automatic checking.'
@@ -117,20 +116,20 @@ export async function PATCH(req: Request, { params }: Ctx) {
       patch.last_alerted_at = null;
     }
 
-    if (!Object.keys(patch).length && phones === null) return bad('Nothing to update.');
+    if (!Object.keys(patch).length && contacts === null) return bad('Nothing to update.');
 
-    if (phones !== null) await replaceContacts(id, phones);
+    if (contacts !== null) await replaceContacts(id, contacts);
 
     if (!Object.keys(patch).length) {
       // A recipients-only edit; nothing on the account row itself changed.
       const row = await maybeOne<any>('select * from openai_accounts where id = $1', [id]);
-      return ok({ ...sanitize(row), phones });
+      return ok({ ...sanitize(row), ...withContacts(contacts!) });
     }
 
     patch.updated_at = new Date().toISOString();
     const saved = await updateById<any>('openai_accounts', id, patch);
     if (!saved) return bad('OpenAI account not found', 404);
-    return ok({ ...sanitize(saved), phones: phones ?? (await phonesFor(id)) });
+    return ok({ ...sanitize(saved), ...withContacts(contacts ?? (await contactsFor(id))) });
   });
 }
 

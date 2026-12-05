@@ -141,10 +141,12 @@ export interface OpenAiAccount {
   /** At least one recipient has been messaged about the current episode. */
   alerted: boolean;
   last_alerted_at: string | null;
-  /** Contact person for this project's alerts; falls back to the client's. */
+  /** Legacy project-level contact name; now only names the client fallback number. */
   alert_name: string | null;
   /** Every WhatsApp number configured on this project, in the order added. */
   phones: string[];
+  /** The same numbers, each with the name of the person it belongs to. */
+  contacts?: { name: string | null; phone: string }[];
   /**
    * Who a no-credit alert would actually reach: the project's own numbers, or
    * the client's single number when the project has none of its own.

@@ -132,9 +132,10 @@ export default function OpenAiTrackPage() {
             Whether each client&apos;s OpenAI project can currently make API requests. Projects with automatic
             checking on are checked four times a day, at <strong>10:00, 13:00, 18:00 and 22:00 IST</strong>; each
             check is one minimal request with that project&apos;s own key. If OpenAI reports the quota/credit is
-            exhausted, every WhatsApp number on the project is messaged <strong>once</strong> through the same AI
-            Sensy setup the downtime alerts use — not on every check, and again only if the project recovers and
-            then runs dry again. This does not read a dollar balance — OpenAI exposes none for a project key.
+            exhausted, every WhatsApp contact on the project is messaged right away through the same AI Sensy setup
+            the downtime alerts use, then reminded <strong>once a day at 18:00 IST</strong> (from the next day) until
+            it is recharged. If it recovers and runs dry again, everyone is messaged right away again. This does
+            not read a dollar balance — OpenAI exposes none for a project key.
           </p>
         </div>
         <div className="actions">
@@ -329,13 +330,15 @@ function Recipients({ row }: { row: Row }) {
   }
   // No numbers of its own: what is shown is the client's, standing in.
   const viaClient = !row.phones?.length;
+  const names = new Map((row.contacts ?? []).map((c) => [c.phone, c.name]));
+  const label = (p: string) => (names.get(p) ? `${names.get(p)} — ${p}` : p);
   const shown = list.slice(0, 2);
   const rest = list.length - shown.length;
   return (
-    <div title={list.join('\n')}>
+    <div title={list.map(label).join('\n')}>
       {shown.map((p) => (
         <div key={p} className="mono" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
-          {p}
+          {label(p)}
           {viaClient && <span style={{ color: 'var(--muted)' }}> (client)</span>}
         </div>
       ))}
